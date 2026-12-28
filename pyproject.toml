@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pagepair"
+version = "0.8.0"
+description = "Translate a paper's PDF and keep its layout"
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+license = "AGPL-3.0-only"
+# BabelDOC and those of its packages that PagePair's path imports
+dependencies = [
+    "babeldoc==0.8.2",
+    "chardet>=5.2.0",
+    "httpx[socks]>=0.27.0",
+    "hyperscan>=0.7.13",
+    "numpy>=2.0.2",
+    "onnxruntime>=1.16.1",
+    "opencv-python-headless>=4.10.0.84",
+    "peewee>=3.17.8",
+    "psutil>=7.0.0",
+    "pymupdf>=1.26.7,<2",
+    "regex",
+    "tenacity>=9.0.0",
+]
+
+[project.scripts]
+pagepair = "pagepair:main"
+
+[tool.setuptools]
+py-modules = ["pagepair"]
+
+[tool.uv]
+environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
+# uv leaves out the packages BabelDOC asks for itself; pip installs them all, and PagePair works the same with them
+dependency-metadata = [{ name = "babeldoc", version = "0.8.2", requires-dist = [] }]
