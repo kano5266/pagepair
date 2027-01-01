@@ -42,7 +42,7 @@ Either takes about 330 MB with its Python. `--warmup` fetches BabelDOC's layout 
 
 The output file must be new. Answers are kept in BabelDOC's cache, so a run that was stopped goes on from where it was.
 
-When a model changes a formula or a style mark, PagePair asks again for that paragraph. If the answer is still wrong, the paragraph stays in the paper's language, and the last line counts such paragraphs (`retained`).
+When a model changes a formula or a style mark, or leaves running text untranslated, PagePair asks again for that paragraph. If the answer is still wrong, the paragraph stays in the paper's language, and the last line counts such paragraphs (`retained`). It is not kept as an answer, so the next run asks for it again.
 
 ## What it does to a paper
 

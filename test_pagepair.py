@@ -35,6 +35,7 @@ from pagepair import (
     runs_in,
     similarity,
     text_lines,
+    untranslated,
     with_spaces,
     words_in,
 )
@@ -70,11 +71,24 @@ class PlaceholderRecoveryTests(unittest.TestCase):
         self.translator.caller.complete = Mock(side_effect=[
             {"translations": [{"id": 0, "output": "比較する。"}, {"id": 1, "output": "{v3}を使う。"}]},
             {"translations": [{"id": 0, "output": "比較する。"}]},
+            {"translations": [{"id": 0, "output": "{v1}を比較する。"}]},
         ])
         result = json.loads(self.translator.do_llm_translate(self.prompt))
         self.assertEqual(result[0]["output"], self.source[0])
         self.assertEqual(self.translator.retained_count, 1)
         self.assertEqual(send.call_args.args, ("warning",))
+
+    def test_the_second_retry_is_told_what_was_wrong(self):
+        call = Mock(side_effect=[
+            {"translations": [{"id": 0, "output": "{v1}を比較する。{v2}は{v2}である。"}, {"id": 1, "output": "{v3}を使う。"}]},
+            {"translations": [{"id": 0, "output": "{v1}を{v2}と比較する。{v2}は値である。"}]},
+            {"translations": [{"id": 0, "output": "{v1}を{v2}と比較する。"}]},
+        ])
+        self.translator.caller.complete = call
+        self.assertEqual(json.loads(self.translator.do_llm_translate(self.prompt))[0]["output"], "{v1}を{v2}と比較する。")
+        self.assertNotIn("could not be used", call.call_args_list[1].args[0])
+        self.assertIn("{v2} is there 2 times, not 1.", call.call_args.args[0])
+        self.assertEqual(self.translator.retained_count, 0)
 
     def test_splits_a_truncated_batch(self):
         call = Mock(side_effect=[
@@ -461,6 +475,17 @@ class PaperTests(unittest.TestCase):
         self.assertEqual(named(lines), ["title", "title", "isolate_formula", "isolate_formula", "title", "plain text"])
         self.assertEqual(named([line for line in lines if line[4] != "Abstract"]), [name for name, *_ in boxes])
 
+    def test_a_text_found_twice_is_one_place_with_both_its_ends(self):
+        def places(*boxes):
+            return [(name, tuple(round(edge) for edge in place)) for name, place in self.classes(PaperLayout.found_once(self.layout(*boxes)))]
+
+        line, short, moved = (70, 482, 447, 496), (70, 482, 436, 496), (90, 482, 460, 496)
+        self.assertEqual(places(("plain text", 0.8, line), ("plain text", 0.3, short)), [("plain text", line)])
+        self.assertEqual(places(("plain text", 0.8, short), ("plain text", 0.3, line)), [("plain text", line)])
+        self.assertEqual(places(("plain text", 0.8, line), ("plain text", 0.3, moved)), [("plain text", (70, 482, 460, 496))])
+        for other in (("plain text", 0.3, (70, 482, 447, 501)), ("title", 0.3, short)):   # another text, and another kind
+            self.assertEqual(len(places(("plain text", 0.8, line), other)), 2)
+
     def test_a_paragraph_cut_at_a_tall_fraction_is_one(self):
         def boxes(second_line=72, last_word="and it goes on to the edge"):
             page = pymupdf.open().new_page()
@@ -545,6 +570,18 @@ class AlgorithmTests(unittest.TestCase):
             self.assertEqual(translated, ["Algorithm1:Swappingwords", "Input:Sourcetextx", "//Tokenizex", "foreachwordwinxdo",
                                           "Chooseasubstitutesfromthetableatrandom"])
             self.assertEqual(left, ["1", "y=Tokenize(x)", "2", "3", "4", "s=0", "5", "returny"])
+
+    def test_a_line_left_alone_does_not_reach_the_step_under_it(self):
+        names = dict(enumerate(["plain text", "isolate_formula"]))
+        whole = YoloBox(xyxy=(58, 90, 500, 200), conf=numpy.float32(1), cls=0)
+        boxes = PaperLayout.step_by_step(YoloResult(names, boxes=[whole]), self.page(self.STEPS)).boxes
+        # a page 842 high, its places counted from the foot and in whole points, as BabelDOC has them
+        feet = [int(842 - box.xyxy[3] - 1) for box in boxes if names[int(box.cls)] == "isolate_formula"]
+        tops = [int(842 - box.xyxy[1] + 1) for box in boxes if names[int(box.cls)] == "plain text"]
+        under = [(foot, top) for foot in feet for top in tops if abs(foot - top) < 4]
+        self.assertTrue(under)
+        for foot, top in under:
+            self.assertGreaterEqual(foot, top)
 
     def test_a_break_on_a_steps_line_stays(self):
         steps = [*self.STEPS[:-1], ("5", "replace s with w in y break", ""), ("6", "return y", "")]
@@ -642,6 +679,106 @@ class SecondRequestTests(unittest.TestCase):
         with self.assertRaisesRegex(AnswerFailure, "as in the paper"):   # BabelDOC then leaves it where it is
             translator.llm_translate("Rules" + SINGLE_MARKER + source[1])
         self.assertEqual(translator.caller.complete.call_count, 1)
+
+
+class LanguageTests(unittest.TestCase):
+    """Running text that came back in the paper's language."""
+
+    PROSE = "The method first sets each {v1} to an empty set, and then it looks for a sink of every {v2} in the graph."
+    JAPANESE = "この手法はまず各{v1}を空集合とし、次にグラフの各{v2}のシンクを探す。"
+    SHORT = "Use {v3} here."
+
+    def translator(self, *replies, ignore_cache=True):
+        translator = PagePairTranslator(argparse.Namespace(
+            source="en", target="ja", model="fixture-language", provider="host", workers=1, ignore_cache=ignore_cache))
+        translator.caller.complete = Mock(side_effect=[
+            {"translations": [{"id": number, "output": output} for number, output in reply.items()]} for reply in replies])
+        return translator
+
+    def batch(self, *passages):
+        return "Rules" + BATCH_MARKER + json.dumps([{"id": number, "input": text} for number, text in enumerate(passages)])
+
+    def outputs(self, translator, *passages):
+        return [row["output"] for row in json.loads(translator.llm_translate(self.batch(*passages)))]
+
+    def kept_answers(self):
+        """The cache, in memory."""
+        kept = {}
+        for name, does in (("get", lambda _, asked: kept.get(asked)), ("set", lambda _, asked, given: kept.update({asked: given}))):
+            patcher = patch(f"babeldoc.translator.cache.TranslationCache.{name}", does)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return kept
+
+    def test_running_text_is_told_from_what_stays(self):
+        english = "The method begins by setting each {v1} to the empty set and goes on to find a sink for each {v2}."
+        chinese = "该方法首先将每个{v1}设为空集，然后寻找图中每个{v2}的汇点。"
+        reference = "Mandar Joshi, Eunsol Choi, Daniel S Weld, and Luke Zettlemoyer. 2017. Triviaqa: A large scale distantly supervised challenge dataset for reading comprehension."
+        address = "<style id='1'>13</style>https://example.org/2018/06/cloud- now-offers-preemptible-pricing-and-global- availability.html and more at example.org"
+        for target, passage, answer, wrong in (
+            ("ja", self.PROSE, self.PROSE, True),
+            ("ja", self.PROSE, english, True),
+            ("ja", self.PROSE, chinese, True),
+            ("ja", self.PROSE, self.JAPANESE, False),
+            ("zh-CN", self.PROSE, chinese, False),
+            ("zh-CN", self.PROSE, self.PROSE, True),
+            ("de", self.PROSE, self.PROSE, True),
+            ("de", self.PROSE, "Das Verfahren setzt zuerst jedes {v1} auf die leere Menge und sucht dann eine Senke für jedes {v2} im Graphen.", False),
+            ("ja", "// The area under the curve", "// 曲線下面積", False),
+            ("ja", reference, reference, False),
+            ("ja", address, address, False),
+            ("ja", self.SHORT, self.SHORT, False),
+        ):
+            with self.subTest(target=target, passage=passage[:20], answer=answer[:20]):
+                self.assertEqual(untranslated(passage, answer, target), wrong)
+
+    def test_a_passage_left_in_english_is_asked_for_again_alone(self):
+        translator = self.translator({0: self.PROSE, 1: "ここで{v3}を使う。"}, {0: self.JAPANESE})
+        self.assertEqual(self.outputs(translator, self.PROSE, self.SHORT), [self.JAPANESE, "ここで{v3}を使う。"])
+        self.assertEqual(translator.caller.complete.call_count, 2)
+        self.assertNotIn(self.SHORT, translator.caller.complete.call_args.args[0])
+        self.assertEqual(translator.retained_count, 0)
+
+    @patch("pagepair.send")
+    def test_one_still_in_english_is_counted_and_not_asked_for_again(self, send):
+        translator = self.translator(*[{0: self.PROSE}] * 3)
+        self.assertEqual(self.outputs(translator, self.PROSE), [self.PROSE])
+        with self.assertRaises(AnswerFailure):   # BabelDOC then leaves it where it is
+            translator.llm_translate("Rules" + SINGLE_MARKER + self.PROSE)
+        self.assertEqual(translator.caller.complete.call_count, 3)
+        self.assertEqual((translator.retained_count, translator.validated_count), (1, 0))
+        self.assertEqual(send.call_args.args, ("warning",))
+
+    @patch("pagepair.send")
+    def test_what_stayed_as_it_was_is_no_answer_to_the_next_run(self, send):
+        for passage, bad, good in ((self.PROSE, self.PROSE, self.JAPANESE), (self.SHORT, "ここで使う。", "ここで{v3}を使う。")):
+            with self.subTest(passage=passage):
+                kept = self.kept_answers()
+                first = self.translator({0: bad, 1: "はい。"}, {0: bad}, {0: bad}, ignore_cache=False)
+                self.assertEqual(self.outputs(first, passage, "Yes."), [passage, "はい。"])
+                self.assertEqual([[row["output"] for row in json.loads(answer)] for answer in kept.values()], [["はい。"]])
+                second = self.translator({0: good}, ignore_cache=False)
+                self.assertEqual(self.outputs(second, passage, "Yes."), [good, "はい。"])
+                self.assertNotIn("Yes.", second.caller.complete.call_args.args[0])
+                third = self.translator(ignore_cache=False)
+                self.assertEqual(self.outputs(third, passage, "Yes."), [good, "はい。"])
+
+    def test_english_an_earlier_version_kept_is_asked_for_again(self):
+        kept = self.kept_answers()
+        kept[self.batch(self.PROSE)] = json.dumps([{"id": 0, "output": self.PROSE}])
+        self.assertEqual(self.outputs(self.translator({0: self.JAPANESE}, ignore_cache=False), self.PROSE), [self.JAPANESE])
+        kept["Rules" + SINGLE_MARKER + self.PROSE] = self.PROSE
+        translator = self.translator({0: self.JAPANESE}, ignore_cache=False)
+        self.assertEqual(translator.llm_translate("Rules" + SINGLE_MARKER + self.PROSE), self.JAPANESE)
+        self.assertEqual(set(kept.values()), {json.dumps([{"id": 0, "output": self.JAPANESE}], ensure_ascii=False), self.JAPANESE})
+
+    @patch("pagepair.send")
+    def test_english_an_earlier_version_kept_is_no_answer_when_it_stays_so(self, send):
+        kept, alone = self.kept_answers(), "Rules" + SINGLE_MARKER + self.PROSE
+        kept[alone] = self.PROSE
+        with self.assertRaises(AnswerFailure):
+            self.translator({0: self.PROSE}, {0: self.PROSE}, ignore_cache=False).llm_translate(alone)
+        self.assertEqual(self.translator({0: self.JAPANESE}, ignore_cache=False).llm_translate(alone), self.JAPANESE)
 
 
 class DrawingTests(unittest.TestCase):

@@ -1,5 +1,5 @@
-# The formula for kano5266/tap, filled in by release.sh: uv installs from the list of packages with their checksums, with
-# a Python of its own.
+# The formula for kano5266/tap, filled in by release.sh: uv installs from the list of packages
+# with their checksums, with a Python of its own.
 class Pagepair < Formula
   desc "Translate a paper's PDF with its layout kept"
   homepage "https://github.com/kano5266/pagepair"
